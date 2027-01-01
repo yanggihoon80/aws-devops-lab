@@ -16,6 +16,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Install Test Dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest httpx
+
+      - name: Run Pytest
+        run: python -m pytest -v
+      
       # 2. SSH 개인 키 설정
       - name: Setup SSH
         env:

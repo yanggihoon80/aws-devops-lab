@@ -4,7 +4,7 @@ app = FastAPI()
 
 @app.get("/")
 def home():
-    return {"message": "AWS CI/CD Lab", "version": "1.0"}
+    return {"message": "AWS CI/CD Lab", "version": "1.1"}
 
 
 @app.get("/health")

@@ -78,11 +78,29 @@ phases:
           exit 1
         fi
 
-        echo "6. 새 버전 배포 확인"
-        aws ecs wait services-stable --cluster "$CLUSTER" --services "$ECS_SERVICE"
-        RESULT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$ECS_SERVICE" --output json)
-        jq -e --arg task "$TASK" '.services[0] | .taskDefinition == $task and .runningCount == 1 and .deployments[0].rolloutState == "COMPLETED"' <<< "$RESULT" >/dev/null || {
-          echo "새 버전이 배포되지 않았습니다. ECS 서비스 이벤트를 확인하세요."
+        echo "6. 새 버전 배포 확인 (최대 60회)"
+        for attempt in {1..60}; do
+          RESULT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$ECS_SERVICE" --output json)
+          echo "배포 상태 확인 $attempt/60"
+          jq -c '.services[0].deployments[]? | {status,taskDefinition,rolloutState,runningCount,desiredCount,failedTasks}' <<< "$RESULT"
+          if jq -e --arg task "$TASK" '
+            .services[0] | .taskDefinition == $task and .desiredCount == 1 and .runningCount == 1
+            and (.deployments | length == 1)
+            and any(.deployments[]; .status == "PRIMARY" and .taskDefinition == $task and .rolloutState == "COMPLETED")
+          ' <<< "$RESULT" >/dev/null; then
+            echo "배포 완료 $IMAGE"
+            break
+          fi
+          if jq -e --arg task "$TASK" 'any(.services[0].deployments[]?; .taskDefinition == $task and .rolloutState == "FAILED")' <<< "$RESULT" >/dev/null; then
+            echo "새 태스크 배포 실패"
+          elif (( attempt >= 3 )) && ! jq -e --arg task "$TASK" 'any(.services[0].deployments[]?; .taskDefinition == $task and .status == "PRIMARY")' <<< "$RESULT" >/dev/null; then
+            echo "신규 버전이 PRIMARY가 아닙니다. 롤백 또는 다른 배포를 확인하세요."
+          elif (( attempt == 60 )); then
+            echo "배포 확인 시간 초과"
+          else
+            sleep 10
+            continue
+          fi
+          jq '{failures, events:.services[0].events[:5], reasons:[.services[0].deployments[]?.rolloutStateReason]}' <<< "$RESULT"
           exit 1
-        }
-        echo "배포 완료 $IMAGE"
+        done

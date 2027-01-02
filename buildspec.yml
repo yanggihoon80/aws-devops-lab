@@ -1,0 +1,88 @@
+version: 0.2
+
+env:
+  shell: bash
+  variables:
+    AWS_DEFAULT_REGION: "ap-northeast-2"
+    TF_IN_AUTOMATION: "true"
+    ECS_SERVICE: "lab18-service"
+    AWS_PAGER: ""
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+    commands:
+      - |
+        set -euo pipefail
+        # CodeBuild 환경: Ubuntu x86_64, Docker 권한 모드 활성화
+        curl -fsSL --retry 3 https://releases.hashicorp.com/terraform/1.11.4/terraform_1.11.4_linux_amd64.zip -o /tmp/lab18-tf.zip
+        echo "1ce994251c00281d6845f0f268637ba50c0005657eb3cf096b92f753b42ef4dc  /tmp/lab18-tf.zip" | sha256sum -c -
+        unzip -oq /tmp/lab18-tf.zip terraform -d /usr/local/bin
+        python -m pip install -r requirements.txt
+
+  build:
+    commands:
+      - |
+        set -euo pipefail
+        export AWS_REGION="$AWS_DEFAULT_REGION"
+
+        echo "1. FastAPI 테스트"
+        python -m pytest -q test_main.py
+
+        echo "2. Terraform 인프라 구성"
+        terraform -chdir=terraform init -input=false -no-color
+        terraform -chdir=terraform validate -no-color
+        terraform -chdir=terraform apply -input=false -auto-approve -lock-timeout=120s -no-color
+        REPO=$(terraform -chdir=terraform output -raw repository_url)
+        CLUSTER=$(terraform -chdir=terraform output -raw cluster_name)
+        SG=$(terraform -chdir=terraform output -raw security_group_id)
+        SUBNETS=$(terraform -chdir=terraform output -json subnet_ids)
+        ROLE=$(aws iam get-role --role-name lab18-ecs-execution-role --query Role.Arn --output text)
+
+        echo "3. Docker 이미지 빌드 및 ECR 등록"
+        REGISTRY=${REPO%%/*}
+        IMAGE="$REPO:${CODEBUILD_BUILD_ID##*:}"
+        aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+        docker build -t "$IMAGE" .
+        docker push "$IMAGE"
+
+        echo "4. ECS 태스크 정의 등록"
+        CONTAINERS=$(jq -nc --arg image "$IMAGE" '[{
+          name:"lab18-api", image:$image, essential:true,
+          portMappings:[{containerPort:8000,protocol:"tcp"}],
+          healthCheck:{
+            command:["CMD","python","-c","import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/health\",timeout=3)"],
+            interval:10, timeout:5, retries:3, startPeriod:15
+          }
+        }]')
+        TASK=$(aws ecs register-task-definition --family lab18-api \
+          --requires-compatibilities FARGATE --network-mode awsvpc \
+          --cpu 256 --memory 512 --execution-role-arn "$ROLE" \
+          --container-definitions "$CONTAINERS" --query taskDefinition.taskDefinitionArn --output text)
+
+        echo "5. ECS 서비스 생성 또는 업데이트"
+        NETWORK=$(jq -nc --argjson ids "$SUBNETS" --arg sg "$SG" \
+          '{awsvpcConfiguration:{subnets:$ids,securityGroups:[$sg],assignPublicIp:"ENABLED"}}')
+        DEPLOY='{"deploymentCircuitBreaker":{"enable":true,"rollback":true},"maximumPercent":200,"minimumHealthyPercent":100}'
+        CURRENT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$ECS_SERVICE" --output json)
+        OPTIONS=(--cluster "$CLUSTER" --task-definition "$TASK" --desired-count 1
+          --network-configuration "$NETWORK" --deployment-configuration "$DEPLOY")
+        if jq -e '.services[0].status == "ACTIVE"' <<< "$CURRENT" >/dev/null; then
+          aws ecs update-service --service "$ECS_SERVICE" "${OPTIONS[@]}" --query service.serviceName
+        elif jq -e '.failures[0].reason == "MISSING" or .services[0].status == "INACTIVE"' <<< "$CURRENT" >/dev/null; then
+          aws ecs create-service --service-name "$ECS_SERVICE" --launch-type FARGATE "${OPTIONS[@]}" --query service.serviceName
+        else
+          echo "서비스 상태를 확인하세요."
+          jq '{failures, status:.services[0].status}' <<< "$CURRENT"
+          exit 1
+        fi
+
+        echo "6. 새 버전 배포 확인"
+        aws ecs wait services-stable --cluster "$CLUSTER" --services "$ECS_SERVICE"
+        RESULT=$(aws ecs describe-services --cluster "$CLUSTER" --services "$ECS_SERVICE" --output json)
+        jq -e --arg task "$TASK" '.services[0] | .taskDefinition == $task and .runningCount == 1 and .deployments[0].rolloutState == "COMPLETED"' <<< "$RESULT" >/dev/null || {
+          echo "새 버전이 배포되지 않았습니다. ECS 서비스 이벤트를 확인하세요."
+          exit 1
+        }
+        echo "배포 완료 $IMAGE"
